@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 DEV ABIR GLORY — Fast & Stable Guest Account Generator, Bio Updater & Clan Join Helper
-- Direct-IP Sequential Pacing & Debounced 429 Circuit Breaker (prevents strike multiplication)
+- Direct-IP Sequential Pacing & Debounced 429 Circuit Breaker (fast-fail, no multi-minute hang)
 - Rotating HTTP/HTTPS proxy support (PROXY_URLS env or data/proxies.txt)
-- Dynamic OB version propagation + GetLoginData retry + detailed Clan Join diagnostics
+- Strict batch deadline to avoid exceeding GENERATE_BATCH_TIMEOUT
+- Unified data/accounts.json & data/devices.json paths
 """
 
 import hmac
@@ -58,11 +59,9 @@ DEVICES_FILE = os.path.join(DATA_DIR, "devices.json")
 PROXIES_FILE = os.path.join(DATA_DIR, "proxies.txt")
 
 try:
-    GEN_MAX_WORKERS = max(4, min(24, int(os.environ.get("GEN_MAX_WORKERS", "16") or "16")))
+    GEN_MAX_WORKERS = max(4, min(16, int(os.environ.get("GEN_MAX_WORKERS", "8") or "8")))
 except (TypeError, ValueError):
-    GEN_MAX_WORKERS = 16
-
-REGISTER_DELAY_SEC = 0.0
+    GEN_MAX_WORKERS = 8
 
 _RAW_PROXY_ENV = str(
     os.environ.get("PROXY_URLS")
@@ -73,7 +72,11 @@ _RAW_PROXY_ENV = str(
 
 
 class Config:
+    DATA_DIR = DATA_DIR
     ACCOUNTS_FILE = ACCOUNTS_FILE
+    DEVICES_FILE = DEVICES_FILE
+    PROXIES_FILE = PROXIES_FILE
+
     API_HEX_KEY = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
     API_SECRET_KEY = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
 
@@ -196,20 +199,22 @@ _PROXY_RR_IDX: int = 0
 
 # Direct-IP sequential pacing + debounced 429 circuit breaker
 _DIRECT_REG_LOCK = threading.Lock()
-_DIRECT_SEM = threading.BoundedSemaphore(1)  # Strictly 1 direct-IP registration at a time to stop burst 429s
+_DIRECT_SEM = threading.BoundedSemaphore(1)
 _DIRECT_NEXT_AT: float = 0.0
 _DIRECT_STRIKES: int = 0
 _DIRECT_LAST_429: float = 0.0
 _DIRECT_COOLDOWN_UNTIL: float = 0.0
 
 
-def _acquire_direct_register_slot() -> Tuple[bool, int]:
+def _acquire_direct_register_slot(deadline: Optional[float] = None) -> Tuple[bool, int]:
     """
     Strictly pace direct-IP guest:register calls and respect active 429 cooldown.
     Returns (allowed, wait_remaining_sec).
     """
     global _DIRECT_NEXT_AT, _DIRECT_STRIKES
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            return False, 0
         wait_for = 0.0
         with _DIRECT_REG_LOCK:
             now = time.time()
@@ -220,27 +225,23 @@ def _acquire_direct_register_slot() -> Tuple[bool, int]:
             if now < _DIRECT_NEXT_AT:
                 wait_for = _DIRECT_NEXT_AT - now
             else:
-                gap = 1.6 if _DIRECT_STRIKES == 0 else min(4.0, 1.8 + 0.7 * _DIRECT_STRIKES)
-                _DIRECT_NEXT_AT = now + gap + random.uniform(0.15, 0.5)
+                gap = 1.8 if _DIRECT_STRIKES == 0 else min(4.0, 2.0 + 0.7 * _DIRECT_STRIKES)
+                _DIRECT_NEXT_AT = now + gap + random.uniform(0.15, 0.45)
                 return True, 0
-        time.sleep(min(wait_for, 1.0))
+        time.sleep(min(wait_for, 0.8))
 
 
 def _report_direct_register_429(retry_after_hdr: Optional[str] = None) -> int:
-    """
-    Trigger debounced circuit breaker on 429.
-    Debounces concurrent hits within 4s so multiple threads don't multiply strikes.
-    """
     global _DIRECT_NEXT_AT, _DIRECT_STRIKES, _DIRECT_LAST_429, _DIRECT_COOLDOWN_UNTIL
     with _DIRECT_REG_LOCK:
         now = time.time()
         if (now - _DIRECT_LAST_429) >= 4.0 or _DIRECT_STRIKES == 0:
             _DIRECT_STRIKES = min(4, _DIRECT_STRIKES + 1)
         _DIRECT_LAST_429 = now
-        cd = 12 * (2 ** (_DIRECT_STRIKES - 1))  # 12s -> 24s -> 48s -> 60s max
+        cd = 15 * (2 ** (_DIRECT_STRIKES - 1))  # 15s -> 30s -> 60s
         if retry_after_hdr and str(retry_after_hdr).strip().isdigit():
             cd = max(cd, int(str(retry_after_hdr).strip()))
-        cd = min(65, max(10, cd))
+        cd = min(90, max(15, cd))
         _DIRECT_COOLDOWN_UNTIL = max(_DIRECT_COOLDOWN_UNTIL, now + cd)
         _DIRECT_NEXT_AT = max(_DIRECT_NEXT_AT, _DIRECT_COOLDOWN_UNTIL)
         return max(1, int(_DIRECT_COOLDOWN_UNTIL - now))
@@ -261,9 +262,9 @@ def _normalize_proxy_line(raw: str) -> Optional[str]:
     if "://" in s:
         return s
     parts = s.split(":")
-    if len(parts) == 2:
+    if len(parts) == 2 and parts[1].isdigit():
         return f"http://{parts[0]}:{parts[1]}"
-    if len(parts) == 4:
+    if len(parts) == 4 and parts[1].isdigit():
         return f"http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
     return None
 
@@ -332,7 +333,7 @@ def get_cooldown_remaining() -> int:
 def get_cooldown_info() -> Tuple[int, str]:
     rem = get_cooldown_remaining()
     if rem > 0:
-        return rem, f"Garena rate-limit cooldown ({rem}s left) — configure proxies to bypass"
+        return rem, f"Garena IP rate-limit cooldown ({rem}s left) — configure proxies in Admin Panel or wait"
     return 0, ""
 
 
@@ -376,7 +377,7 @@ def get_shared_generator_pool() -> ThreadPoolExecutor:
 
 def _build_session(proxy_url: Optional[str] = None) -> requests.Session:
     s = requests.Session()
-    adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=0)
+    adapter = HTTPAdapter(pool_connections=6, pool_maxsize=6, max_retries=0)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
     if proxy_url:
@@ -519,8 +520,8 @@ def _save_device_entries(uid_keys: List[str], device_id: str, client_ip: str, de
             for k in uid_keys:
                 if k:
                     devs[str(k)] = dict(entry)
-            if len(devs) > 2000:
-                keys_keep = list(devs.keys())[-2000:]
+            if len(devs) > 2500:
+                keys_keep = list(devs.keys())[-2500:]
                 devs = {k: devs[k] for k in keys_keep}
             tmp = DEVICES_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -601,7 +602,7 @@ def fetch_version_config(region: str = "BD", session: Optional[requests.Session]
             fetched_ok = False
             for _ in range(2):
                 try:
-                    r = s.get(url, timeout=(3.5, 5.0), verify=False)
+                    r = s.get(url, timeout=(3.0, 4.5), verify=False)
                     if r.status_code == 200:
                         j = r.json()
                         server_url = j.get("server_url") or "https://loginbp.ppmainecoonghj.com/"
@@ -621,7 +622,7 @@ def fetch_version_config(region: str = "BD", session: Optional[requests.Session]
                         fetched_ok = True
                         break
                 except Exception:
-                    time.sleep(0.2)
+                    time.sleep(0.15)
 
             with _CACHE_LOCK:
                 ts_store = now if fetched_ok else (now - _VERSION_CACHE_TTL + 120.0)
@@ -782,6 +783,7 @@ class GarenaClient:
         lang: str = "bn",
         region: str = "BD",
         retries: Optional[int] = None,
+        deadline: Optional[float] = None,
     ) -> Optional[int]:
         urls = [Config.URL_GUEST_REGISTER]
         if gop_url and "connect.garena.com" in str(gop_url):
@@ -800,19 +802,26 @@ class GarenaClient:
 
         if retries is None:
             p_cnt = get_proxy_count()
-            retries = min(4, p_cnt + 1) if p_cnt > 0 else 2
+            retries = min(3, p_cnt + 1) if p_cnt > 0 else 1
 
         bad_proxies = set()
         self.last_rate_limited = False
         self.last_error = ""
 
         for attempt in range(retries):
+            if deadline is not None and time.monotonic() >= deadline:
+                self.last_error = "Batch deadline exceeded during registration"
+                return None
+
             if not self.proxy_url:
                 with _DIRECT_SEM:
-                    allowed, rem = _acquire_direct_register_slot()
+                    allowed, rem = _acquire_direct_register_slot(deadline=deadline)
                     if not allowed:
-                        self.last_rate_limited = True
-                        self.last_error = f"Rate-limited (429): wait {rem}s or configure proxies"
+                        if rem > 0:
+                            self.last_rate_limited = True
+                            self.last_error = f"Rate-limited (429): wait {rem}s or configure proxies"
+                        else:
+                            self.last_error = "Batch deadline exceeded"
                         return None
                     res_uid, retry_after = self._send_register_once(
                         urls[attempt % len(urls)], data_str, sig, lang, region, game_version, app_version, release_version
@@ -849,7 +858,7 @@ class GarenaClient:
                 return None
 
             if attempt + 1 < retries:
-                time.sleep(0.5 * (attempt + 1))
+                time.sleep(0.35 * (attempt + 1))
 
         return None
 
@@ -866,7 +875,7 @@ class GarenaClient:
             "Authorization": f"Signature {sig}",
         }
         try:
-            resp = self.session.post(url, headers=headers, data=data_str, verify=False, timeout=(5, 8))
+            resp = self.session.post(url, headers=headers, data=data_str, verify=False, timeout=(3.5, 6.0))
             if resp.status_code == 200:
                 rj = resp.json()
                 uid = (rj.get("data") or {}).get("uid") or rj.get("uid")
@@ -892,7 +901,8 @@ class GarenaClient:
         game_version: str = Config.GAME_VERSION,
         lang: str = "bn",
         region: str = "BD",
-        retries: int = 3,
+        retries: int = 2,
+        deadline: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         urls = [Config.URL_TOKEN_GRANT]
         if gop_url and "connect.garena.com" in str(gop_url):
@@ -910,6 +920,8 @@ class GarenaClient:
         }
         bad_proxies = set()
         for attempt in range(retries):
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             url = urls[attempt % len(urls)]
             headers = {
                 "Accept": "application/json",
@@ -920,7 +932,7 @@ class GarenaClient:
             }
             ra_hdr = None
             try:
-                resp = self.session.post(url, headers=headers, json=body, verify=False, timeout=(5, 8))
+                resp = self.session.post(url, headers=headers, json=body, verify=False, timeout=(3.5, 6.0))
                 if resp.status_code == 200:
                     rj = resp.json()
                     data = rj.get("data", {})
@@ -951,12 +963,12 @@ class GarenaClient:
                     self.last_error = f"Rate-limited (429): wait {rem}s or configure proxies"
                 return None
             if attempt + 1 < retries:
-                time.sleep(0.45 * (attempt + 1))
+                time.sleep(0.3 * (attempt + 1))
         return None
 
     def major_register(
         self, release_v: str, access_token: str, open_id: str, name: str,
-        game_version: str, login_url: str, lang: str = "en", retries: int = 3
+        game_version: str, login_url: str, lang: str = "en", retries: int = 2
     ) -> bool:
         url = f"{login_url.rstrip('/')}/MajorRegister"
         field14 = bytes(ord(c) ^ KEYSTREAM[i % 32] for i, c in enumerate(open_id))
@@ -992,17 +1004,17 @@ class GarenaClient:
                 "X-Unity-Version": Config.UNITY_VERSION,
             }
             try:
-                resp = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(5, 8))
+                resp = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(3.5, 6.0))
                 if resp.status_code == 200:
                     return True
                 self.last_error = f"MajorRegister HTTP {resp.status_code}"
             except Exception as exc:
                 self.last_error = f"MajorRegister exc: {str(exc)[:100]}"
             if attempt + 1 < retries:
-                time.sleep(0.25 * (attempt + 1))
+                time.sleep(0.2 * (attempt + 1))
         return False
 
-    def major_login(self, payload: bytes, login_url: str, release_version: str, retries: int = 3) -> Optional[Dict[str, Any]]:
+    def major_login(self, payload: bytes, login_url: str, release_version: str, retries: int = 2) -> Optional[Dict[str, Any]]:
         url = f"{login_url.rstrip('/')}/MajorLogin"
         host = login_url.replace("https://", "").replace("http://", "").split("/")[0] or "loginbp.ppmainecoonghj.com"
         for attempt in range(retries):
@@ -1019,11 +1031,11 @@ class GarenaClient:
                 "X-Unity-Version": Config.UNITY_VERSION,
             }
             try:
-                resp = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(5, 8))
+                resp = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(3.5, 6.0))
                 if resp.status_code != 200 or len(resp.content) < 40:
                     self.last_error = f"MajorLogin HTTP {resp.status_code} len={len(resp.content)}"
                     if attempt + 1 < retries:
-                        time.sleep(0.25 * (attempt + 1))
+                        time.sleep(0.2 * (attempt + 1))
                     continue
                 if b"Protection Bypass" in resp.content or b"account banned" in resp.content.lower():
                     self.last_error = "MajorLogin blocked/banned response"
@@ -1056,7 +1068,7 @@ class GarenaClient:
             except Exception as exc:
                 self.last_error = f"MajorLogin exc: {str(exc)[:100]}"
             if attempt + 1 < retries:
-                time.sleep(0.25 * (attempt + 1))
+                time.sleep(0.2 * (attempt + 1))
         return None
 
     def choose_region(self, region: str, jwt_token: str, login_url: str, release_version: str, retries: int = 2) -> bool:
@@ -1078,13 +1090,13 @@ class GarenaClient:
                 "X-Unity-Version": Config.UNITY_VERSION,
             }
             try:
-                r = self.session.post(url, data=payload, headers=hdrs, verify=False, timeout=(4, 6))
+                r = self.session.post(url, data=payload, headers=hdrs, verify=False, timeout=(3.5, 5.5))
                 if r.status_code == 200:
                     return True
             except Exception:
                 pass
             if attempt + 1 < retries:
-                time.sleep(0.2 * (attempt + 1))
+                time.sleep(0.15 * (attempt + 1))
         return False
 
     def choose_newbie_choice(self, access_token: str, jwt_token: str, login_url: str, release_version: str) -> bool:
@@ -1105,7 +1117,7 @@ class GarenaClient:
             "X-Unity-Version": Config.UNITY_VERSION,
         }
         try:
-            r = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(4, 6))
+            r = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(3.5, 5.0))
             return r.status_code == 200
         except Exception:
             return False
@@ -1132,7 +1144,7 @@ class GarenaClient:
             "X-Unity-Version": Config.UNITY_VERSION,
         }
         try:
-            r = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(4, 6))
+            r = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(3.5, 5.0))
             return r.status_code == 200
         except Exception:
             return False
@@ -1169,19 +1181,17 @@ class GarenaClient:
         }
         last_status = "no response"
         for endpoint in ("/RequestJoinClan", "/ApplyJoinClan"):
-            for _ in range(2):
-                try:
-                    r = self.session.post(f"{base}{endpoint}", headers=hdrs, data=payload, verify=False, timeout=(5, 7))
-                    if r.status_code == 200:
-                        raw_txt = r.content.decode("latin1", errors="ignore").lower()
-                        if any(err_k in raw_txt for err_k in ("err_", "full", "level", "cooldown", "reject", "limit")):
-                            last_status = f"200 ({endpoint}): {raw_txt[:80]}"
-                            continue
-                        return True, f"HTTP 200 ({endpoint})"
-                    last_status = f"HTTP {r.status_code} ({endpoint}) {r.text[:60]}"
-                except Exception as exc:
-                    last_status = str(exc)[:60]
-                    time.sleep(0.25)
+            try:
+                r = self.session.post(f"{base}{endpoint}", headers=hdrs, data=payload, verify=False, timeout=(3.5, 6.0))
+                if r.status_code == 200:
+                    raw_txt = r.content.decode("latin1", errors="ignore").lower()
+                    if any(err_k in raw_txt for err_k in ("err_", "full", "level", "cooldown", "reject", "limit", "fail")):
+                        last_status = f"200 ({endpoint}): {raw_txt[:80]}"
+                        continue
+                    return True, f"HTTP 200 ({endpoint}, {len(r.content)}B)"
+                last_status = f"HTTP {r.status_code} ({endpoint}) {r.text[:60]}"
+            except Exception as exc:
+                last_status = str(exc)[:60]
         return False, last_status
 
     def join_clan(self, clan_id: Any, jwt_token: str, server_url: str, release_version: str = Config.RELEASE_VER) -> bool:
@@ -1206,7 +1216,7 @@ class GarenaClient:
         }
         for attempt in range(retries):
             try:
-                resp = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(5, 8))
+                resp = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=(3.5, 6.0))
                 if resp.status_code == 200 and len(resp.content) >= 50:
                     for off in [0, 64, 48, 32, 16, 8, 4]:
                         if off >= len(resp.content):
@@ -1217,7 +1227,7 @@ class GarenaClient:
             except Exception:
                 pass
             if attempt + 1 < retries:
-                time.sleep(0.35)
+                time.sleep(0.2)
         return None
 
 
@@ -1242,8 +1252,8 @@ def _save_account_record(data: Dict[str, Any], output_filename: Optional[str] = 
             if str(acc.get("uid")) == str(data.get("uid")):
                 return
         existing.append(data)
-        if len(existing) > 2000:
-            existing = existing[-2000:]
+        if len(existing) > 2500:
+            existing = existing[-2500:]
         try:
             tmp = filename + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -1272,6 +1282,7 @@ class AccountGenerator:
         proxy_url: Optional[str] = None,
         owner_username: str = "",
         group_id: str = "",
+        deadline: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         chosen_proxy = proxy_url if proxy_url is not None else _pick_egress_proxy()
         own_session = session is None
@@ -1297,286 +1308,282 @@ class AccountGenerator:
             clean_prefix = normalize_name_prefix(prefix)
             clean_bio = str(bio or "").strip()[:60] or None
 
-            for _attempt in range(2):
-                try:
-                    password = custom_password or generate_password()
+            # Single clean pass per create_one call (batch worker handles any bounded retry)
+            try:
+                if deadline is not None and time.monotonic() >= deadline:
+                    cls.last_error = "Batch time limit reached"
+                    return None
 
-                    uid = api.register_account(
-                        password, gop_url, app_version,
-                        release_version=release_v, game_version=game_version, lang=lang, region=reg_upper
-                    )
+                password = custom_password or generate_password()
+
+                uid = api.register_account(
+                    password, gop_url, app_version,
+                    release_version=release_v, game_version=game_version, lang=lang, region=reg_upper,
+                    deadline=deadline,
+                )
+                if api.last_rate_limited:
+                    cls.last_rate_limited = True
+                if not uid:
+                    if api.last_error:
+                        cls.last_error = api.last_error
+                        if error_out is not None:
+                            error_out.append(api.last_error)
+                    return None
+
+                tok = api.grant_token(
+                    uid, password, gop_url, app_version,
+                    release_version=release_v, game_version=game_version, lang=lang, region=reg_upper,
+                    deadline=deadline,
+                )
+                if not tok:
                     if api.last_rate_limited:
                         cls.last_rate_limited = True
-                    if not uid:
-                        if api.last_error:
-                            cls.last_error = api.last_error
-                            if error_out is not None:
-                                error_out.append(api.last_error)
-                        if api.last_rate_limited:
-                            return None
-                        continue
-
-                    tok = api.grant_token(
-                        uid, password, gop_url, app_version,
-                        release_version=release_v, game_version=game_version, lang=lang, region=reg_upper
-                    )
-                    if not tok:
-                        if api.last_rate_limited:
-                            cls.last_rate_limited = True
-                        if api.last_error:
-                            cls.last_error = api.last_error
-                            if error_out is not None:
-                                error_out.append(api.last_error)
-                        if api.last_rate_limited:
-                            return None
-                        continue
-
-                    open_id = tok["open_id"]
-                    access_token = tok["access_token"]
-                    platform = tok.get("platform", 4)
-                    client_ip = random.choice(REGIONAL_IPS.get(reg_upper, REGIONAL_IPS["BD"]))
-                    device_id = f"Google|{uuid.uuid4()}"
-                    dev_tuple = random.choice(DEVICES)
-                    dev_prof = {
-                        "model": dev_tuple[0],
-                        "system_software": dev_tuple[1],
-                        "gpu_renderer": dev_tuple[2],
-                        "gpu_version": dev_tuple[3],
-                    }
-                    _save_device_entries([str(uid), str(open_id)], device_id, client_ip, dev_tuple=dev_tuple)
-
-                    nick = generate_random_name(clean_prefix)
-                    mreg_ok = False
-                    for _nick_try in range(3):
-                        nick = generate_random_name(clean_prefix)
-                        if api.major_register(release_v, access_token, open_id, nick, game_version, login_url, lang):
-                            mreg_ok = True
-                            break
-                        time.sleep(0.2)
-                    if not mreg_ok:
-                        if api.last_error:
-                            cls.last_error = api.last_error
-                            if error_out is not None:
-                                error_out.append(api.last_error)
-                        continue
-
-                    res_json = None
-                    login_payload = b""
-                    for _login_att in range(3):
-                        mp, lp = build_login_and_data_payloads(
-                            access_token, open_id, platform, game_version, lang, reg_upper, client_ip, device_id=device_id, device_profile=dev_prof
-                        )
-                        res_json = api.major_login(mp, login_url, release_v)
-                        if res_json and (("8" in res_json) or (8 in res_json)):
-                            login_payload = lp
-                            break
-                        time.sleep(0.2)
-
-                    if not res_json:
-                        cls.last_error = api.last_error or "MajorLogin failed"
-                        if error_out is not None and api.last_error:
+                    if api.last_error:
+                        cls.last_error = api.last_error
+                        if error_out is not None:
                             error_out.append(api.last_error)
-                        continue
+                    return None
 
-                    jwt_token = _gd(res_json, 8)
-                    server_url_raw = _gd(res_json, 10)
-                    account_id = _gd(res_json, 1)
+                open_id = tok["open_id"]
+                access_token = tok["access_token"]
+                platform = tok.get("platform", 4)
+                client_ip = random.choice(REGIONAL_IPS.get(reg_upper, REGIONAL_IPS["BD"]))
+                device_id = f"Google|{uuid.uuid4()}"
+                dev_tuple = random.choice(DEVICES)
+                dev_prof = {
+                    "model": dev_tuple[0],
+                    "system_software": dev_tuple[1],
+                    "gpu_renderer": dev_tuple[2],
+                    "gpu_version": dev_tuple[3],
+                }
+                _save_device_entries([str(uid), str(open_id)], device_id, client_ip, dev_tuple=dev_tuple)
 
-                    if not jwt_token:
-                        cls.last_error = "Missing JWT token in MajorLoginRes"
+                nick = generate_random_name(clean_prefix)
+                mreg_ok = False
+                for _nick_try in range(2):
+                    nick = generate_random_name(clean_prefix)
+                    if api.major_register(release_v, access_token, open_id, nick, game_version, login_url, lang, retries=2):
+                        mreg_ok = True
+                        break
+                    time.sleep(0.15)
+                if not mreg_ok:
+                    if api.last_error:
+                        cls.last_error = api.last_error
                         if error_out is not None:
-                            error_out.append(cls.last_error)
-                        continue
+                            error_out.append(api.last_error)
+                    return None
 
-                    if not server_url_raw:
-                        api.choose_region(reg_upper, jwt_token, login_url, release_v)
-                        for _login_att2 in range(3):
-                            mp2, lp2 = build_login_and_data_payloads(
-                                access_token, open_id, platform, game_version, lang, reg_upper, client_ip, device_id=device_id, device_profile=dev_prof
-                            )
-                            res_json2 = api.major_login(mp2, login_url, release_v)
-                            if res_json2 and (("10" in res_json2) or (10 in res_json2)):
-                                res_json = res_json2
-                                login_payload = lp2
-                                break
-                            time.sleep(0.2)
+                res_json = None
+                login_payload = b""
+                for _login_att in range(2):
+                    mp, lp = build_login_and_data_payloads(
+                        access_token, open_id, platform, game_version, lang, reg_upper, client_ip, device_id=device_id, device_profile=dev_prof
+                    )
+                    res_json = api.major_login(mp, login_url, release_v, retries=2)
+                    if res_json and (("8" in res_json) or (8 in res_json)):
+                        login_payload = lp
+                        break
+                    time.sleep(0.15)
 
-                        jwt_token = _gd(res_json, 8) or jwt_token
-                        server_url_raw = _gd(res_json, 10)
-                        account_id = _gd(res_json, 1) or account_id
+                if not res_json:
+                    cls.last_error = api.last_error or "MajorLogin failed"
+                    if error_out is not None and api.last_error:
+                        error_out.append(api.last_error)
+                    return None
 
-                    if not server_url_raw:
-                        cls.last_error = "Missing server_url after ChooseRegion"
-                        if error_out is not None:
-                            error_out.append(cls.last_error)
-                        continue
-                    if reg_upper == "IND" and ("client.ind.freefiremobile.com" in str(server_url_raw) or "ppmainecoonghj.com" in str(server_url_raw)):
-                        server_url_raw = "https://clientbp.freefireind.in"
+                jwt_token = _gd(res_json, 8)
+                server_url_raw = _gd(res_json, 10)
+                account_id = _gd(res_json, 1)
 
-                    server_time = _gd(res_json, 21)
-                    aes_ak = _gd(res_json, 22)
-                    iv_i = _gd(res_json, 23)
-                    if "__RAW_HEX__" in res_json and "__OFFSET__" in res_json:
-                        try:
-                            _raw = bytes.fromhex(res_json["__RAW_HEX__"])[int(res_json["__OFFSET__"]):]
-                            _off = 0
-                            _rf = {}
-                            while _off < len(_raw):
-                                _tag, _off = decode_varint(_raw, _off)
-                                if _tag is None:
-                                    break
-                                _fn, _wt = _tag >> 3, _tag & 7
-                                if _wt == 0:
-                                    _, _off = decode_varint(_raw, _off)
-                                elif _wt == 2:
-                                    _ln, _off = decode_varint(_raw, _off)
-                                    if _ln is None or _off + _ln > len(_raw):
-                                        break
-                                    _rf[_fn] = _raw[_off:_off + _ln]
-                                    _off += _ln
-                                elif _wt == 1:
-                                    _off += 8
-                                elif _wt == 5:
-                                    _off += 4
-                                else:
-                                    break
-                            if isinstance(_rf.get(22), (bytes, bytearray)) and len(_rf[22]) == 16:
-                                aes_ak = _rf[22]
-                            if isinstance(_rf.get(23), (bytes, bytearray)) and len(_rf[23]) == 16:
-                                iv_i = _rf[23]
-                        except Exception:
-                            pass
-                    ak_hex = (aes_ak.hex() if isinstance(aes_ak, (bytes, bytearray)) else (str(aes_ak).encode("latin1").hex() if isinstance(aes_ak, str) and len(aes_ak) == 16 else (str(aes_ak) if aes_ak else "")))
-                    iv_hex = (iv_i.hex() if isinstance(iv_i, (bytes, bytearray)) else (str(iv_i).encode("latin1").hex() if isinstance(iv_i, str) and len(iv_i) == 16 else (str(iv_i) if iv_i else "")))
-                    st_val = int(server_time) if (server_time and str(server_time).isdigit()) else int(time.time())
-
-                    level = 1
-                    exp = 0
-                    func_addrs = "" if reg_upper == "IND" else "202.81.106.94:39699"
-                    info_addrs = "" if reg_upper == "IND" else "202.81.106.13:39801"
-                    bio_ok = False
-                    clan_joined = False
-                    clan_join_msg = ""
-
-                    if active_mode:
-                        try:
-                            ld_data = api.get_login_data(login_payload, jwt_token, server_url_raw, release_v, retries=2)
-                            if ld_data:
-                                def _gf(f, d=None):
-                                    v = ld_data.get(str(f), {}).get("data")
-                                    return v if v is not None else d
-                                level = int(_gf(6, 2) or 2)
-                                exp = int(_gf(7, 48) or 48)
-                                nick = _gf(4, nick) or nick
-                                func_addrs = _gf(14, func_addrs) or func_addrs
-                                info_addrs = _gf(32, info_addrs) or info_addrs
-                                acc_id_ld = _gf(1)
-                                if acc_id_ld:
-                                    account_id = acc_id_ld
-                            else:
-                                level = 2
-                                exp = 48
-                        except Exception:
-                            level = 2
-                            exp = 48
-
-                        try:
-                            api.choose_newbie_choice(access_token, jwt_token, login_url, release_v)
-                        except Exception:
-                            pass
-
-                        if clean_bio:
-                            try:
-                                bio_ok = api.update_bio(clean_bio, jwt_token, server_url_raw, release_v)
-                            except Exception:
-                                bio_ok = False
-
-                        if clan_id and str(clan_id).strip().isdigit():
-                            for _jc in range(2):
-                                try:
-                                    clan_joined, clan_join_msg = api.join_clan_detailed(clan_id, jwt_token, server_url_raw, release_v)
-                                    if clan_joined:
-                                        break
-                                except Exception as je:
-                                    clan_joined = False
-                                    clan_join_msg = str(je)[:60]
-                                time.sleep(0.3)
-
-                        record = {
-                            "uid": str(uid),
-                            "password": password,
-                            "account_id": str(account_id or ""),
-                            "name": nick,
-                            "region": reg_upper,
-                            "date_created": now_str(),
-                            "jwt_token": jwt_token,
-                            "server_url": server_url_raw,
-                            "functional_addrs": func_addrs,
-                            "informational_addrs": info_addrs,
-                            "access_token": access_token,
-                            "server_time": st_val,
-                            "release_version": release_v,
-                            "client_version": game_version,
-                            "aes_ak": ak_hex,
-                            "iv_i": iv_hex,
-                            "activation": True,
-                            "activated": True,
-                            "status": "ACTIVE",
-                            "password_source": "custom" if custom_password else "generated",
-                            "level": level,
-                            "exp": exp,
-                            "bio": clean_bio,
-                            "bio_status": bio_ok,
-                            "clan_joined": clan_joined,
-                            "clan_join_msg": clan_join_msg,
-                            "owner_username": owner_username,
-                            "clan_id": str(clan_id or ""),
-                            "group_id": str(group_id or ""),
-                        }
-                    else:
-                        record = {
-                            "uid": str(uid),
-                            "password": password,
-                            "account_id": str(account_id or ""),
-                            "name": nick,
-                            "region": reg_upper,
-                            "date_created": now_str(),
-                            "jwt_token": jwt_token,
-                            "server_url": server_url_raw,
-                            "functional_addrs": "202.81.106.94:39699",
-                            "informational_addrs": "202.81.106.13:39801",
-                            "access_token": access_token,
-                            "server_time": st_val,
-                            "release_version": release_v,
-                            "client_version": game_version,
-                            "aes_ak": ak_hex,
-                            "iv_i": iv_hex,
-                            "activation": False,
-                            "activated": False,
-                            "status": "NON-ACTIVE",
-                            "password_source": "custom" if custom_password else "generated",
-                            "level": 1,
-                            "exp": 0,
-                            "bio": clean_bio,
-                            "bio_status": False,
-                            "clan_joined": False,
-                            "clan_join_msg": "",
-                            "owner_username": owner_username,
-                            "clan_id": str(clan_id or ""),
-                            "group_id": str(group_id or ""),
-                        }
-
-                    _save_account_record(record, output_filename)
-                    cls.last_error = ""
-                    return record
-
-                except Exception as exc:
-                    cls.last_error = str(exc)[:120]
+                if not jwt_token:
+                    cls.last_error = "Missing JWT token in MajorLoginRes"
                     if error_out is not None:
                         error_out.append(cls.last_error)
-                    time.sleep(0.25)
+                    return None
 
-            return None
+                if not server_url_raw:
+                    api.choose_region(reg_upper, jwt_token, login_url, release_v)
+                    for _login_att2 in range(2):
+                        mp2, lp2 = build_login_and_data_payloads(
+                            access_token, open_id, platform, game_version, lang, reg_upper, client_ip, device_id=device_id, device_profile=dev_prof
+                        )
+                        res_json2 = api.major_login(mp2, login_url, release_v, retries=2)
+                        if res_json2 and (("10" in res_json2) or (10 in res_json2)):
+                            res_json = res_json2
+                            login_payload = lp2
+                            break
+                        time.sleep(0.15)
+
+                    jwt_token = _gd(res_json, 8) or jwt_token
+                    server_url_raw = _gd(res_json, 10)
+                    account_id = _gd(res_json, 1) or account_id
+
+                if not server_url_raw:
+                    cls.last_error = "Missing server_url after ChooseRegion"
+                    if error_out is not None:
+                        error_out.append(cls.last_error)
+                    return None
+                if reg_upper == "IND" and ("client.ind.freefiremobile.com" in str(server_url_raw) or "ppmainecoonghj.com" in str(server_url_raw)):
+                    server_url_raw = "https://clientbp.freefireind.in"
+
+                server_time = _gd(res_json, 21)
+                aes_ak = _gd(res_json, 22)
+                iv_i = _gd(res_json, 23)
+                if "__RAW_HEX__" in res_json and "__OFFSET__" in res_json:
+                    try:
+                        _raw = bytes.fromhex(res_json["__RAW_HEX__"])[int(res_json["__OFFSET__"]):]
+                        _off = 0
+                        _rf = {}
+                        while _off < len(_raw):
+                            _tag, _off = decode_varint(_raw, _off)
+                            if _tag is None:
+                                break
+                            _fn, _wt = _tag >> 3, _tag & 7
+                            if _wt == 0:
+                                _, _off = decode_varint(_raw, _off)
+                            elif _wt == 2:
+                                _ln, _off = decode_varint(_raw, _off)
+                                if _ln is None or _off + _ln > len(_raw):
+                                    break
+                                _rf[_fn] = _raw[_off:_off + _ln]
+                                _off += _ln
+                            elif _wt == 1:
+                                _off += 8
+                            elif _wt == 5:
+                                _off += 4
+                            else:
+                                break
+                        if isinstance(_rf.get(22), (bytes, bytearray)) and len(_rf[22]) == 16:
+                            aes_ak = _rf[22]
+                        if isinstance(_rf.get(23), (bytes, bytearray)) and len(_rf[23]) == 16:
+                            iv_i = _rf[23]
+                    except Exception:
+                        pass
+                ak_hex = (aes_ak.hex() if isinstance(aes_ak, (bytes, bytearray)) else (str(aes_ak).encode("latin1").hex() if isinstance(aes_ak, str) and len(aes_ak) == 16 else (str(aes_ak) if aes_ak else "")))
+                iv_hex = (iv_i.hex() if isinstance(iv_i, (bytes, bytearray)) else (str(iv_i).encode("latin1").hex() if isinstance(iv_i, str) and len(iv_i) == 16 else (str(iv_i) if iv_i else "")))
+                st_val = int(server_time) if (server_time and str(server_time).isdigit()) else int(time.time())
+
+                level = 1
+                exp = 0
+                func_addrs = "" if reg_upper == "IND" else "202.81.106.94:39699"
+                info_addrs = "" if reg_upper == "IND" else "202.81.106.13:39801"
+                bio_ok = False
+                clan_joined = False
+                clan_join_msg = ""
+
+                if active_mode:
+                    try:
+                        ld_data = api.get_login_data(login_payload, jwt_token, server_url_raw, release_v, retries=2)
+                        if ld_data:
+                            def _gf(f, d=None):
+                                v = ld_data.get(str(f), {}).get("data")
+                                return v if v is not None else d
+                            level = int(_gf(6, 2) or 2)
+                            exp = int(_gf(7, 48) or 48)
+                            nick = _gf(4, nick) or nick
+                            func_addrs = _gf(14, func_addrs) or func_addrs
+                            info_addrs = _gf(32, info_addrs) or info_addrs
+                            acc_id_ld = _gf(1)
+                            if acc_id_ld:
+                                account_id = acc_id_ld
+                        else:
+                            level = 2
+                            exp = 48
+                    except Exception:
+                        level = 2
+                        exp = 48
+
+                    try:
+                        api.choose_newbie_choice(access_token, jwt_token, login_url, release_v)
+                    except Exception:
+                        pass
+
+                    if clean_bio:
+                        try:
+                            bio_ok = api.update_bio(clean_bio, jwt_token, server_url_raw, release_v)
+                        except Exception:
+                            bio_ok = False
+
+                    if clan_id and str(clan_id).strip().isdigit():
+                        try:
+                            clan_joined, clan_join_msg = api.join_clan_detailed(clan_id, jwt_token, server_url_raw, release_v)
+                        except Exception as je:
+                            clan_joined = False
+                            clan_join_msg = str(je)[:60]
+
+                    record = {
+                        "uid": str(uid),
+                        "password": password,
+                        "account_id": str(account_id or ""),
+                        "name": nick,
+                        "region": reg_upper,
+                        "date_created": now_str(),
+                        "jwt_token": jwt_token,
+                        "server_url": server_url_raw,
+                        "functional_addrs": func_addrs,
+                        "informational_addrs": info_addrs,
+                        "access_token": access_token,
+                        "server_time": st_val,
+                        "release_version": release_v,
+                        "client_version": game_version,
+                        "aes_ak": ak_hex,
+                        "iv_i": iv_hex,
+                        "activation": True,
+                        "activated": True,
+                        "status": "ACTIVE",
+                        "password_source": "custom" if custom_password else "generated",
+                        "level": level,
+                        "exp": exp,
+                        "bio": clean_bio,
+                        "bio_status": bio_ok,
+                        "clan_joined": clan_joined,
+                        "clan_join_msg": clan_join_msg,
+                        "owner_username": owner_username,
+                        "clan_id": str(clan_id or ""),
+                        "group_id": str(group_id or ""),
+                    }
+                else:
+                    record = {
+                        "uid": str(uid),
+                        "password": password,
+                        "account_id": str(account_id or ""),
+                        "name": nick,
+                        "region": reg_upper,
+                        "date_created": now_str(),
+                        "jwt_token": jwt_token,
+                        "server_url": server_url_raw,
+                        "functional_addrs": "202.81.106.94:39699",
+                        "informational_addrs": "202.81.106.13:39801",
+                        "access_token": access_token,
+                        "server_time": st_val,
+                        "release_version": release_v,
+                        "client_version": game_version,
+                        "aes_ak": ak_hex,
+                        "iv_i": iv_hex,
+                        "activation": False,
+                        "activated": False,
+                        "status": "NON-ACTIVE",
+                        "password_source": "custom" if custom_password else "generated",
+                        "level": 1,
+                        "exp": 0,
+                        "bio": clean_bio,
+                        "bio_status": False,
+                        "clan_joined": False,
+                        "clan_join_msg": "",
+                        "owner_username": owner_username,
+                        "clan_id": str(clan_id or ""),
+                        "group_id": str(group_id or ""),
+                    }
+
+                _save_account_record(record, output_filename)
+                cls.last_error = ""
+                return record
+
+            except Exception as exc:
+                cls.last_error = str(exc)[:120]
+                if error_out is not None:
+                    error_out.append(cls.last_error)
+                return None
         finally:
             if own_session:
                 try:
@@ -1597,6 +1604,7 @@ class AccountGenerator:
         owner_username: str = "",
         group_id: str = "",
         workers: int = GEN_MAX_WORKERS,
+        max_duration: float = 65.0,
     ) -> List[Dict[str, Any]]:
         cls.last_rate_limited = False
         cls.last_error = ""
@@ -1609,13 +1617,13 @@ class AccountGenerator:
         clean_prefix = normalize_name_prefix(prefix)
         target_count = max(1, int(count or 4))
         proxy_cnt = get_proxy_count()
+        deadline = time.monotonic() + max(20.0, float(max_duration or 65.0))
 
         def _emit(msg: str):
             if callback:
                 with cb_lock:
                     callback(msg)
 
-        # Fail fast if direct IP is already in active 429 cooldown
         if proxy_cnt == 0:
             rem, msg_cd = get_cooldown_info()
             if rem > 0:
@@ -1624,7 +1632,6 @@ class AccountGenerator:
                 _emit(f"[RATE-LIMIT] {msg_cd}")
                 return []
 
-        # Pre-warm version config once before workers start
         try:
             fetch_version_config(region)
         except Exception:
@@ -1635,6 +1642,8 @@ class AccountGenerator:
         _emit(f"Initializing {mode_label} Generator ({target_count} bots, {egress_desc}, Region: {region})...")
 
         def _worker(slot_num: int) -> Optional[Dict[str, Any]]:
+            if time.monotonic() >= deadline:
+                return None
             if rate_limited_flag[0] and proxy_cnt == 0:
                 return None
 
@@ -1646,7 +1655,7 @@ class AccountGenerator:
                 acc = cls.create_one(
                     region=region, prefix=clean_prefix, session=sess, active_mode=active_mode,
                     bio=bio, clan_id=clan_id, error_out=local_errs, proxy_url=p_url,
-                    owner_username=owner_username, group_id=group_id,
+                    owner_username=owner_username, group_id=group_id, deadline=deadline,
                 )
                 if acc:
                     with done_lock:
@@ -1664,6 +1673,11 @@ class AccountGenerator:
                         errs.append(reason)
                         return None
 
+                if time.monotonic() + 8.0 >= deadline:
+                    if local_errs:
+                        errs.append(local_errs[-1])
+                    return None
+
                 _emit(f"[WARN] Retrying bot #{slot_num} ({reason})...")
                 p_url2 = _pick_egress_proxy(exclude={p_url} if p_url else None)
                 sess2 = _build_session(proxy_url=p_url2)
@@ -1671,7 +1685,7 @@ class AccountGenerator:
                     retry_acc = cls.create_one(
                         region=region, prefix=clean_prefix, session=sess2, active_mode=active_mode,
                         bio=bio, clan_id=clan_id, error_out=local_errs, proxy_url=p_url2,
-                        owner_username=owner_username, group_id=group_id,
+                        owner_username=owner_username, group_id=group_id, deadline=deadline,
                     )
                 finally:
                     try:
@@ -1698,14 +1712,15 @@ class AccountGenerator:
                     pass
 
         if proxy_cnt == 0:
-            # Direct-IP: run sequentially so the 1st 429 stops remaining slots immediately without worsening IP block
             for idx in range(1, target_count + 1):
-                if rate_limited_flag[0]:
+                if rate_limited_flag[0] or time.monotonic() >= deadline:
                     break
                 try:
                     acc = _worker(idx)
                     if acc:
                         results.append(acc)
+                    elif rate_limited_flag[0]:
+                        break
                 except Exception as exc:
                     errs.append(str(exc)[:120])
         else:
@@ -1719,11 +1734,9 @@ class AccountGenerator:
                 except Exception as exc:
                     errs.append(str(exc)[:120])
 
-            # Top-up pass when proxies are configured
             missing = target_count - len(results)
-            if missing > 0:
+            if missing > 0 and time.monotonic() + 8.0 < deadline:
                 _emit(f"[RETRY] Topping up {missing} remaining bot(s)...")
-                time.sleep(0.5)
                 topup_futs = [pool.submit(_worker, len(results) + i + 1) for i in range(missing)]
                 for fut in as_completed(topup_futs):
                     try:
@@ -1733,8 +1746,8 @@ class AccountGenerator:
                     except Exception:
                         pass
 
-        if not results and errs:
+        if errs and len(results) < target_count:
             cls.last_error = errs[-1]
             _emit(f"[DIAG] Upstream reason: {errs[-1]}")
-        _emit(f"Generated {len(results)}/{target_count} Developer Abir accounts successfully.")
+        _emit(f"Generated {len(results)}/{target_count} Developer Abir accounts.")
         return results
