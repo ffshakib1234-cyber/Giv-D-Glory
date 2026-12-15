@@ -111,7 +111,7 @@ body{
 .field input:focus,.field select:focus{border-color:rgba(226,192,109,.7);box-shadow:0 0 0 3px rgba(226,192,109,.12);background:rgba(16,18,14,.8)}
 
 .launch-footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 13px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);margin-bottom:14px}
-.launch-footer .lf-note{font-size:11px;color:#b8bdb2;display:flex;align-items:center;gap:7px;line-height:1.4}
+.launch-footer .lf-note{font-size:11px;color:#b8bdb2;display:flex;align-items:center;gap:7px;line-height:1.4;flex:1;min-width:200px}
 .launch-footer .lf-note i{color:#e2c06d;flex-shrink:0}
 .launch-footer .lf-cost{font:700 11px JetBrains Mono,monospace;color:#ecd084;padding:4px 10px;border-radius:6px;background:rgba(226,192,109,.12);border:1px solid rgba(226,192,109,.25);white-space:nowrap}
 
@@ -495,7 +495,7 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
         <div class="card">
             <div class="card-head"><div class="card-ic"><i class="fa-solid fa-bolt"></i></div><div class="card-title">Launch New Guild</div></div>
             <div class="launch-steps" aria-label="Guild launch steps"><div class="launch-step current"><span>01</span><b>Guild details</b></div><i class="step-line"></i><div class="launch-step"><span>02</span><b>Bot setup</b></div><i class="step-line"></i><div class="launch-step"><span>03</span><b>Launch</b></div></div>
-            <div class="launch-caption"><i class="fa-solid fa-sparkles"></i><span>Choose your region, enter the clan ID (enable Auto-Accept in guild), then set your bot count.</span></div>
+            <div class="launch-caption"><i class="fa-solid fa-sparkles"></i><span>Choose your region, enter the clan ID (enable Auto-Accept &amp; Lv.1 in guild), then set your bot count.</span></div>
 
             <div class="form-grid-3">
                 <div class="field"><label><i class="fa-solid fa-earth-asia"></i><span>Region</span></label>
@@ -522,7 +522,7 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
             </div>
 
             <div class="launch-footer">
-                <div class="lf-note"><i class="fa-solid fa-shield-halved"></i><span>Isolated 4-bot squads run independently in parallel.</span></div>
+                <div class="lf-note" id="lf-note"><i class="fa-solid fa-shield-halved"></i><span>Isolated squads run independently in parallel. 0 credits charged if launch fails.</span></div>
                 <div class="lf-cost">Cost: <span id="g-cost">4 credits</span></div>
             </div>
 
@@ -731,7 +731,7 @@ function toast(msg, type="info"){
     const t = document.createElement("div");
     t.className = "toast " + type; t.innerText = msg;
     w.appendChild(t);
-    setTimeout(()=>{t.style.opacity="0";setTimeout(()=>t.remove(),300)},3600);
+    setTimeout(()=>{t.style.opacity="0";setTimeout(()=>t.remove(),300)},3800);
 }
 
 function _applyGeneratorStatus(gs){
@@ -778,6 +778,17 @@ async function loadMe(){
 function updateLaunchButton(){
     const count = parseInt(document.getElementById("g-count").value, 10) || 1;
     document.getElementById("g-cost").innerText = count + " credit" + (count > 1 ? "s" : "");
+    const noteEl = document.getElementById("lf-note");
+    if(noteEl){
+        if(_proxyCount === 0 && count === 4){
+            noteEl.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i><span>Direct IP (0 proxies): Garena limits 4th bot (429) without proxies. 0 credits charged if incomplete.</span>';
+        } else if(_proxyCount > 0){
+            noteEl.innerHTML = `<i class="fa-solid fa-shield-halved"></i><span>Proxy rotation active (${_proxyCount} proxies). 0 credits charged if launch fails.</span>`;
+        } else {
+            noteEl.innerHTML = '<i class="fa-solid fa-shield-halved"></i><span>Isolated squads run independently in parallel. 0 credits charged if launch fails.</span>';
+        }
+    }
+
     const btn = document.getElementById("launch-btn");
     const txt = document.getElementById("launch-text");
     if(btn.dataset.loading === "true") return;
@@ -1211,6 +1222,7 @@ function renderGuildCard(team, accs, logs, statsData){
             gained_glory: Number(b.gained_glory || 0),
             in_guild: Boolean(b.in_guild),
             guild_sync_known: Boolean(b.guild_sync_known),
+            clan_join_msg: String(b.clan_join_msg || ""),
         });
     });
 
@@ -1273,7 +1285,7 @@ function renderGuildCard(team, accs, logs, statsData){
         else if (st.includes("ERR")) { cls = "err"; lbl = "Error"; }
         const gloryTxt = b.in_guild ? `${bg.toLocaleString()} G ✓` : (b.guild_sync_known ? "Not in Guild" : "Pending");
         const gloryCls = b.in_guild ? "bg" : "bg pending";
-        return `<div class="gc-bot-tile" title="UID: ${escAttr(b.uid)} | Guild Glory: ${bg} | Matches Done: ${mp}">
+        return `<div class="gc-bot-tile" title="UID: ${escAttr(b.uid)} | Guild Glory: ${bg} | Matches Done: ${mp}${b.clan_join_msg ? " | Join: " + escAttr(b.clan_join_msg) : ""}">
             <div class="gc-bot-top"><span class="bn">${esc(b.nickname || b.uid)}</span><span class="dotpill ${cls}"><i></i>${esc(lbl)}</span></div>
             <div class="gc-bot-btm"><span>Lv.${lv} · ${mp} done</span><span class="${gloryCls}">${gloryTxt}</span></div>
         </div>`;
@@ -1284,8 +1296,9 @@ function renderGuildCard(team, accs, logs, statsData){
     if (!window._prevSquadGlory) window._prevSquadGlory = {};
     window._prevSquadGlory[sqKey] = displaySquadGlory;
 
+    const joinDiag = bots.find(b => b.clan_join_msg && !b.in_guild)?.clan_join_msg || "";
     const notInGuildWarn = (bots.length > 0 && guildSyncKnown && guildMatchedCount === 0)
-        ? `<div class="guild-warn-banner"><i class="fa-solid fa-triangle-exclamation"></i><span>0/${totalBots} bots in Guild ${esc(clanId)} — enable Auto-Accept &amp; Lv.1 req in game, then Sync!</span></div>`
+        ? `<div class="guild-warn-banner"><i class="fa-solid fa-triangle-exclamation"></i><span>0/${totalBots} bots inside Guild ${esc(clanId)} — enable Auto-Accept &amp; Lv.1 req in game, then Sync!${joinDiag ? " (" + esc(joinDiag.slice(0,48)) + ")" : ""}</span></div>`
         : "";
 
     return `
@@ -1647,7 +1660,6 @@ async function launchGroup(){
             return;
         }
 
-        // Open progress modal ONLY after server accepted the launch
         document.getElementById("lm-region").innerText = region;
         document.getElementById("lm-clan").innerText = clan;
         document.getElementById("lm-cost").innerText = count + " credit" + (count > 1 ? "s" : "");
@@ -1671,11 +1683,18 @@ async function launchGroup(){
         toast("Guild launching...", "success");
         me.credits = d.credits_left;
         document.getElementById("credits-value").innerText = d.credits_left;
-        await loadMe();
 
         let finished = false;
         const pollOnce = async () => {
             if(finished) return;
+            if((Date.now() - _launchStartedAt) > 82000){
+                finished = true;
+                document.getElementById("lm-foot-btn").innerText = "Timed out · Credits Restored";
+                toast("Launch timed out — no credits were deducted", "error");
+                await loadMe();
+                setTimeout(closeLaunchModal, 1200);
+                return;
+            }
             try{
                 const pUrl = launchId ? ("/api/progress?launch_id=" + encodeURIComponent(launchId)) : "/api/progress";
                 const pr = await fetch(pUrl);
@@ -1685,10 +1704,10 @@ async function launchGroup(){
                 if(!pd.creating && (Date.now() - _launchStartedAt) > 1000){
                     finished = true;
                     if(meta.error){
-                        document.getElementById("lm-foot-btn").innerText = "Failed · No Credits Deducted";
+                        document.getElementById("lm-foot-btn").innerText = "Failed · 0 Credits Deducted";
                         toast(meta.error, "error");
                         await loadMe();
-                        setTimeout(closeLaunchModal, 1400);
+                        setTimeout(closeLaunchModal, 1600);
                     } else {
                         document.getElementById("lm-s1").className = "lm-st done";
                         document.getElementById("lm-s2").className = "lm-st done";
@@ -1701,7 +1720,7 @@ async function launchGroup(){
                         }
                         await loadMe();
                         loadBots();
-                        setTimeout(closeLaunchModal, 1100);
+                        setTimeout(closeLaunchModal, 1000);
                     }
                 }
             }catch(_){}
