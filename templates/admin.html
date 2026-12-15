@@ -109,6 +109,7 @@ button.adm-chip-btn.active{background:linear-gradient(135deg,#ebd086,#cba040);co
 .owner-card .card-head{border-bottom-color:rgba(52,211,153,.18)}
 .owner-card .card-ic{background:rgba(52,211,153,.14);color:#6ee7b7}
 .owner-pill{margin-left:auto;font:800 9.5px JetBrains Mono,monospace;padding:3px 9px;border-radius:999px;background:rgba(52,211,153,.14);border:1px solid rgba(52,211,153,.35);color:#6ee7b7;letter-spacing:.7px}
+.warn-pill{margin-left:auto;font:800 9.5px JetBrains Mono,monospace;padding:3px 9px;border-radius:999px;background:rgba(251,191,36,.14);border:1px solid rgba(251,191,36,.35);color:#fcd34d;letter-spacing:.6px}
 .preset-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:12px}
 button.preset-chip{height:30px;padding:0 11px;border-radius:8px;font:700 11px JetBrains Mono,monospace;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);color:#d8cfbc;box-shadow:none;cursor:pointer}
 button.preset-chip:hover{border-color:rgba(52,211,153,.5);color:#6ee7b7}
@@ -127,6 +128,7 @@ button.preset-chip:hover{border-color:rgba(52,211,153,.5);color:#6ee7b7}
 .field input,.field textarea{width:100%;min-height:43px;padding:12px 14px;border-radius:11px;border:1px solid rgba(216,207,188,.22);background:rgba(17,18,13,.82);color:#fffbf4;font-size:13px;outline:none;font-family:Inter,sans-serif}
 .field input:focus,.field textarea:focus{border-color:#d8cfbc;box-shadow:0 0 0 3px rgba(216,207,188,.12)}
 .field textarea{resize:vertical;min-height:96px}
+.field textarea.mono{font-family:'JetBrains Mono',monospace;font-size:11.5px;min-height:112px}
 .eng-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
 
 .info{padding:10px 12px;border-radius:11px;background:rgba(86,84,73,.22);border:1px solid rgba(216,207,188,.2);color:#ded9cb;font-size:11px;line-height:1.6;margin-bottom:12px;display:flex;gap:8px}
@@ -245,9 +247,9 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
         </div>
     </div>
 
-    <div class="admin-intro"><div><div class="intro-kicker">DEV ABIR GLORY · ADMINISTRATION</div><div class="intro-title">Welcome to your control room</div><div class="intro-copy">Manage users, credits, notices, and launches from one place.</div></div><div class="admin-tools"><input id="admin-search" class="admin-search" type="search" placeholder="Search users, coupons, history…" aria-label="Search admin records"><button class="btn btn-gold" id="refresh-admin" type="button" onclick="manualRefreshAdmin()"><i class="fa-solid fa-rotate"></i> Refresh data</button></div></div>
+    <div class="admin-intro"><div><div class="intro-kicker">DEV ABIR GLORY · ADMINISTRATION</div><div class="intro-title">Welcome to your control room</div><div class="intro-copy">Manage users, credits, proxies, notices, and launches from one place.</div></div><div class="admin-tools"><input id="admin-search" class="admin-search" type="search" placeholder="Search users, coupons, history…" aria-label="Search admin records"><button class="btn btn-gold" id="refresh-admin" type="button" onclick="manualRefreshAdmin()"><i class="fa-solid fa-rotate"></i> Refresh data</button></div></div>
 
-    <nav class="admin-nav" aria-label="Admin sections"><a class="active" href="#overview"><i class="fa-solid fa-chart-pie"></i>Overview</a><a id="nav-owner-link" href="#owner-signup-card" style="display:none"><i class="fa-solid fa-crown"></i>Owner Limits</a><a href="#squads"><i class="fa-solid fa-server"></i>Live Squads</a><a href="#logs"><i class="fa-solid fa-terminal"></i>Live Logs</a><a href="#tools"><i class="fa-solid fa-wand-magic-sparkles"></i>Quick tools</a><a href="#engine"><i class="fa-solid fa-sliders"></i>Engine</a><a href="#coupons"><i class="fa-solid fa-ticket"></i>Coupons</a><a href="#users"><i class="fa-solid fa-users"></i>Users</a><a href="#history"><i class="fa-solid fa-clock-rotate-left"></i>History</a></nav>
+    <nav class="admin-nav" aria-label="Admin sections"><a class="active" href="#overview"><i class="fa-solid fa-chart-pie"></i>Overview</a><a id="nav-owner-link" href="#owner-signup-card" style="display:none"><i class="fa-solid fa-crown"></i>Owner Limits</a><a href="#squads"><i class="fa-solid fa-server"></i>Live Squads</a><a href="#proxies"><i class="fa-solid fa-network-wired"></i>Proxies &amp; 429</a><a href="#logs"><i class="fa-solid fa-terminal"></i>Live Logs</a><a href="#tools"><i class="fa-solid fa-wand-magic-sparkles"></i>Quick tools</a><a href="#engine"><i class="fa-solid fa-sliders"></i>Engine</a><a href="#coupons"><i class="fa-solid fa-ticket"></i>Coupons</a><a href="#users"><i class="fa-solid fa-users"></i>Users</a><a href="#history"><i class="fa-solid fa-clock-rotate-left"></i>History</a></nav>
 
     <div class="adm-bulk-bar">
         <button class="adm-chip-btn gold" type="button" onclick="bulkAction('sync_guilds')"><i class="fa-solid fa-arrows-rotate"></i>Sync All Guilds</button>
@@ -263,7 +265,7 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
         <div class="stat-box"><div class="lbl">Bots Online</div><div class="val" id="st-bots">0</div></div>
         <div class="stat-box"><div class="lbl">Live Matches</div><div class="val" id="st-matches">0</div></div>
         <div class="stat-box"><div class="lbl">Live Glory</div><div class="val" id="st-glory">0</div></div>
-        <div class="stat-box"><div class="lbl">Coupons</div><div class="val" id="st-coupons">0</div></div>
+        <div class="stat-box"><div class="lbl">Proxies / 429</div><div class="val" id="st-proxies">0</div></div>
     </div>
 
     <!-- OWNER ONLY SECTION -->
@@ -305,6 +307,29 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
     </div>
 
     <div class="grid" id="tools">
+        <div class="card" id="proxies">
+            <div class="card-head">
+                <div class="card-ic"><i class="fa-solid fa-network-wired"></i></div>
+                <div class="card-title">Proxy &amp; Rate-Limit (429) Manager</div>
+                <span class="warn-pill" id="proxy-status-pill">0 PROXIES</span>
+            </div>
+            <div class="card-body">
+                <div class="info">
+                    <i class="fa-solid fa-circle-info"></i>
+                    <div>Garena limits direct server IP to ~3 guest registrations before HTTP <b>429</b>. Add HTTP/HTTPS proxies (one per line: <code>ip:port</code>, <code>ip:port:user:pass</code>, or <code>http://user:pass@ip:port</code>) for 4-bot squads.</div>
+                </div>
+                <div class="field">
+                    <label>Proxy List (<span id="proxy-count-lbl">0</span> active · <span id="proxy-cd-lbl">Direct IP Ready</span>)</label>
+                    <textarea id="proxy-list-input" class="mono" placeholder="http://user:pass@1.2.3.4:8080&#10;1.2.3.4:8080:user:pass&#10;5.6.7.8:3128"></textarea>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr auto;gap:8px">
+                    <button class="btn btn-emerald" type="button" style="justify-content:center" onclick="saveProxies()"><i class="fa-solid fa-floppy-disk"></i> Save Proxies</button>
+                    <button class="btn btn-danger" type="button" onclick="clearProxies()"><i class="fa-solid fa-trash"></i> Clear</button>
+                </div>
+                <div id="proxy-msg" class="msg"></div>
+            </div>
+        </div>
+
         <div class="card" id="notices">
             <div class="card-head"><div class="card-ic"><i class="fa-solid fa-bullhorn"></i></div><div class="card-title">Create Notice (Site-wide)</div></div>
             <div class="card-body">
@@ -502,6 +527,68 @@ async function saveOwnerSignupCredits(){
     }catch(e){ toast("Network error", "error"); }
 }
 
+function _applyProxyStatusUI(count, st){
+    const cnt = Number(count || 0);
+    const cd = Number((st && st.remaining) || 0);
+    const pill = document.getElementById("proxy-status-pill");
+    const cntLbl = document.getElementById("proxy-count-lbl");
+    const cdLbl = document.getElementById("proxy-cd-lbl");
+    const statBox = document.getElementById("st-proxies");
+    if(cntLbl) cntLbl.innerText = cnt;
+    if(cdLbl) cdLbl.innerText = cnt > 0 ? "Proxy Rotation Active" : (cd > 0 ? `429 Cooldown (${cd}s)` : "Direct IP Ready");
+    if(pill){
+        pill.innerText = cnt > 0 ? `${cnt} PROXIES` : (cd > 0 ? `429: ${cd}s` : "DIRECT IP");
+        pill.className = cnt > 0 ? "owner-pill" : "warn-pill";
+    }
+    if(statBox){
+        statBox.innerText = cnt > 0 ? `${cnt}P` : (cd > 0 ? `${cd}s` : "0P");
+    }
+}
+
+async function loadProxies(){
+    try{
+        const r = await fetch("/api/admin/proxies");
+        const d = await r.json();
+        if(!d.ok) return;
+        const ta = document.getElementById("proxy-list-input");
+        if(ta && document.activeElement !== ta){
+            ta.value = d.proxies || "";
+        }
+        _applyProxyStatusUI(d.count, d.status);
+    }catch(e){}
+}
+
+async function saveProxies(){
+    const ta = document.getElementById("proxy-list-input");
+    const msg = document.getElementById("proxy-msg");
+    msg.className = "msg";
+    try{
+        const r = await fetch("/api/admin/proxies", {
+            method:"POST",
+            headers:{"Content-Type":"application/json"},
+            body: JSON.stringify({proxies: ta ? ta.value : ""})
+        });
+        const d = await r.json();
+        if(d.ok){
+            if(ta) ta.value = d.proxies || "";
+            _applyProxyStatusUI(d.count, d.status);
+            msg.className = "msg ok";
+            msg.innerText = d.count > 0 ? `✅ Saved ${d.count} active proxy/proxies!` : "✅ Proxy list cleared (using Direct IP).";
+            toast(`Saved ${d.count} proxies`, "success");
+        } else {
+            msg.className = "msg err";
+            msg.innerText = "❌ " + (d.error || "Failed");
+        }
+    }catch(e){ toast("Network error", "error"); }
+}
+
+async function clearProxies(){
+    if(!(await adminConfirm("Clear Proxies", "Remove all configured proxies and fall back to Direct IP?"))) return;
+    const ta = document.getElementById("proxy-list-input");
+    if(ta) ta.value = "";
+    await saveProxies();
+}
+
 async function submitPw(e){
     e.preventDefault();
     const pw = document.getElementById("pw").value;
@@ -535,7 +622,7 @@ function showAdminContent(){
 }
 
 async function refreshAll(){
-    loadStats(); loadSquads(); loadLogs(); loadEngineSettings(); loadCoupons(); loadUsers(); loadNotices(); loadHistory();
+    loadStats(); loadSquads(); loadProxies(); loadLogs(); loadEngineSettings(); loadCoupons(); loadUsers(); loadNotices(); loadHistory();
     if(_isOwner) loadOwnerSignupCredits();
 }
 
@@ -561,7 +648,9 @@ async function loadStats(){
         document.getElementById("st-bots").innerText = `${d.online_bots||0}/${d.total_bots||0}`;
         document.getElementById("st-matches").innerText = d.active_matches || 0;
         document.getElementById("st-glory").innerText = Number(d.total_glory||0).toLocaleString();
-        document.getElementById("st-coupons").innerText = d.total_coupons;
+        if(d.generator_status){
+            _applyProxyStatusUI(d.generator_status.proxies, d.generator_status);
+        }
         if(d.is_owner && d.signup_credits !== undefined){
             const curEl = document.getElementById("owner-cur-signup");
             const inpEl = document.getElementById("owner-signup-val");
@@ -599,7 +688,7 @@ async function loadLogs(){
         if(!box) return;
         let items = d.ok ? (d.logs || []) : [];
         if(_logFilter === "match") items = items.filter(x => /match|team|squad|glory/i.test(String(x.message||"")));
-        if(_logFilter === "error") items = items.filter(x => ["error","warning"].includes(String(x.level||"").toLowerCase()) || /err|fail|timeout|disconnect/i.test(String(x.message||"")));
+        if(_logFilter === "error") items = items.filter(x => ["error","warning"].includes(String(x.level||"").toLowerCase()) || /err|fail|timeout|disconnect|429/i.test(String(x.message||"")));
         items = items.slice(-60).reverse();
         if(!items.length){ box.innerHTML = '<div class="empty"><i class="fa-solid fa-terminal"></i>No matching logs</div>'; return; }
         box.innerHTML = items.map(x => {
